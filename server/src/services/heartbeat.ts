@@ -201,6 +201,7 @@ const MAX_INLINE_WAKE_COMMENT_BODY_TOTAL_CHARS = 12_000;
 const execFile = promisify(execFileCallback);
 const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 const CANCELLABLE_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
+const ZOMBIE_RUN_LIVENESS_THRESHOLD_MS = 10 * 60 * 1000; // 10 minutes
 const HEARTBEAT_RUN_TERMINAL_STATUSES = ["succeeded", "failed", "cancelled", "timed_out"] as const;
 const UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES = ["failed", "cancelled", "timed_out"] as const;
 export {
@@ -6442,6 +6443,45 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .then((rows) => rows[0] ?? null);
   }
 
+
+  function isZombieRun(run: typeof heartbeatRuns.$inferSelect): boolean {
+    if (run.status !== "running") return false;
+    const lastActivity = run.lastOutputAt ?? run.updatedAt ?? run.startedAt;
+    if (!lastActivity) return true;
+    return Date.now() - new Date(lastActivity).getTime() >= ZOMBIE_RUN_LIVENESS_THRESHOLD_MS;
+  }
+
+  async function sweepZombieRuns(opts?: { now?: Date; batchSize?: number }): Promise<{ swept: number }> {
+    const now = opts?.now ?? new Date();
+    const staleThreshold = new Date(now.getTime() - ZOMBIE_RUN_LIVENESS_THRESHOLD_MS);
+    const zombies = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.status, "running"),
+          sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.updatedAt}, ${heartbeatRuns.startedAt}) <= ${staleThreshold.toISOString()}::timestamptz`,
+        ),
+      )
+      .limit(opts?.batchSize ?? 50);
+
+    let swept = 0;
+    for (const run of zombies) {
+      if (runningProcesses.has(run.id) || activeRunExecutions.has(run.id)) continue;
+      const updated = await setRunStatus(run.id, "failed", {
+        finishedAt: now,
+        error: "liveness_timeout: no output for >10min",
+        errorCode: "liveness_timeout",
+      });
+      if (updated) {
+        await releaseIssueExecutionAndPromote(updated);
+        swept += 1;
+        logger.warn({ runId: run.id, companyId: run.companyId, agentId: run.agentId }, "sweepZombieRuns: flipped stale running run to failed");
+      }
+    }
+    return { swept };
+  }
+
   async function reapOrphanedRuns(opts?: { staleThresholdMs?: number }) {
     const staleThresholdMs = opts?.staleThresholdMs ?? 0;
     const now = new Date();
@@ -8829,6 +8869,15 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           activeExecutionRun = null;
         }
 
+        if (activeExecutionRun && isZombieRun(activeExecutionRun)) {
+          await tx
+            .update(heartbeatRuns)
+            .set({ status: "failed", finishedAt: new Date(), error: "liveness_timeout: no output for >10min", errorCode: "liveness_timeout", updatedAt: new Date() })
+            .where(eq(heartbeatRuns.id, activeExecutionRun.id));
+          logger.warn({ runId: activeExecutionRun.id, issueId: issue.id }, "reconciler: nulled zombie run (liveness_timeout)");
+          activeExecutionRun = null;
+        }
+
         if (!activeExecutionRun && issue.executionRunId) {
           await tx
             .update(issues)
@@ -8861,6 +8910,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
           if (legacyRun) {
             if (await cancelStaleScheduledRetry(legacyRun)) {
+              activeExecutionRun = null;
+            } else if (isZombieRun(legacyRun)) {
+              await tx
+                .update(heartbeatRuns)
+                .set({ status: "failed", finishedAt: new Date(), error: "liveness_timeout: no output for >10min", errorCode: "liveness_timeout", updatedAt: new Date() })
+                .where(eq(heartbeatRuns.id, legacyRun.id));
+              logger.warn({ runId: legacyRun.id, issueId: issue.id }, "reconciler: nulled zombie legacy run (liveness_timeout)");
               activeExecutionRun = null;
             } else {
               activeExecutionRun = legacyRun;
@@ -9687,6 +9743,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     reportRunActivity: clearDetachedRunWarning,
 
     reapOrphanedRuns,
+    sweepZombieRuns,
 
     promoteDueScheduledRetries,
     retryScheduledRetryNow,
